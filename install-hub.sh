@@ -18,6 +18,9 @@ PATH="$PATH:/usr/sbin:/sbin"
 trap 'exit 1' HUP INT TERM
 
 REPO="xubiaolin/monitor"
+GITHUB_BASE="${MONITOR_GITHUB_MIRROR:-https://github.com}"
+GITHUB_BASE="${GITHUB_BASE%/}"
+RELEASE_BASE="$GITHUB_BASE/$REPO/releases/latest/download"
 SERVICE="monitor-hub"
 UNIT="/etc/systemd/system/monitor-hub.service"
 # Everything but the unit lives under one directory: the two binaries at the top,
@@ -101,14 +104,13 @@ press() {
 # that name in the working directory.
 check_self() {
 	[ -f "$0" ] && grep -qxF '# monitor hub installer.' "$0" 2>/dev/null || return 0
-	base="https://github.com/$REPO/releases/latest/download"
 	self="$(mktemp -d)"
 	trap 'rm -rf "$self"' EXIT
 	# GitHub out of reach is reported by the install, which needs it as well;
 	# the menu's other entries do not. A release published before the script
 	# was an asset carries no line for it.
 	want=""
-	if curl -fsSL --max-time 30 "$base/sha256sums.txt" -o "$self/sums" 2>/dev/null; then
+	if curl -fsSL --max-time 30 "$RELEASE_BASE/sha256sums.txt" -o "$self/sums" 2>/dev/null; then
 		want="$(sed -n 's/^\([0-9a-f]\{64\}\)  *install-hub.sh$/\1/p' "$self/sums")"
 	fi
 	if [ -z "$want" ] || [ "$(sha256sum "$0" | cut -d' ' -f1)" = "$want" ]; then
@@ -118,11 +120,11 @@ check_self() {
 	fi
 
 	warn "这份脚本不是最新发布的那一版，先换成新的"
-	curl -fsSL --max-time 30 "$base/install-hub.sh" -o "$self/new" || die "新脚本下载失败：$base/install-hub.sh"
+	curl -fsSL --max-time 30 "$RELEASE_BASE/install-hub.sh" -o "$self/new" || die "新脚本下载失败：$RELEASE_BASE/install-hub.sh"
 	[ "$(sha256sum "$self/new" | cut -d' ' -f1)" = "$want" ] || die "新脚本校验不通过，已丢弃，$0 未改动"
 	# Written through the existing file, which keeps its mode and owner. The shell
 	# reads nothing further from it: exec follows.
-	cat "$self/new" >"$0" || die "写不进 $0。手动更新：curl -fsSL $base/install-hub.sh -o $0"
+	cat "$self/new" >"$0" || die "写不进 $0。手动更新：curl -fsSL $RELEASE_BASE/install-hub.sh -o $0"
 	rm -rf "$self"
 	ok "脚本" "已更新"
 	# The parser consumed "$@", so the request is rebuilt from what it recorded;
@@ -214,7 +216,6 @@ install_hub() {
 	*) die "不支持的架构：$(uname -m)（发布的是 x86_64 与 aarch64）" ;;
 	esac
 	asset="monitor-hub-$arch-unknown-linux-musl"
-	base="https://github.com/$REPO/releases/latest/download"
 	ok "架构" "$arch"
 
 	# Whatever the command line did not specify is recovered from the old unit;
@@ -287,9 +288,9 @@ install_hub() {
 	# contains no tag -- so this must not follow redirects. A missing asset still
 	# redirects, so the download below is what catches an architecture that was
 	# never published.
-	tag="$(curl -fsSI -o /dev/null -w '%{redirect_url}' "$base/$asset" 2>/dev/null |
+	tag="$(curl -fsSI --max-time 30 -o /dev/null -w '%{redirect_url}' "$RELEASE_BASE/$asset" 2>/dev/null |
 		sed -n 's#.*/download/\([^/]*\)/.*#\1#p')" || true
-	[ -n "$tag" ] || die "查不到最新发布版；GitHub 不可达，或还没有任何发布"
+	[ -n "$tag" ] || die "查不到最新发布版：$RELEASE_BASE/$asset"
 	ok "版本" "$tag"
 
 	# Everything is written while the old hub still serves, under names of this
@@ -302,15 +303,15 @@ install_hub() {
 	unit_new=""
 	trap 'rm -rf "$stage"; [ -z "$unit_new" ] || rm -f "$unit_new"' EXIT
 	rc=0
-	curl -fsSL --max-time 300 "$base/$asset" -o "$stage/$asset" || rc=$?
+	curl -fsSL --max-time 300 "$RELEASE_BASE/$asset" -o "$stage/$asset" || rc=$?
 	# 23 is curl's write error.
 	[ "$rc" != 23 ] || die "写入新版本失败，磁盘可能满了；运行中的 hub 没有动"
-	[ "$rc" = 0 ] || die "二进制下载失败：$base/$asset"
+	[ "$rc" = 0 ] || die "二进制下载失败：$RELEASE_BASE/$asset"
 	ok "下载" "$(du -h "$stage/$asset" | cut -f1)"
 
 	# Verified against the release's own checksum file, so a truncated transfer or
 	# a substituted asset is caught before anything lands in /opt/monitor.
-	curl -fsSL --max-time 30 "$base/sha256sums.txt" -o "$stage/sums" ||
+	curl -fsSL --max-time 30 "$RELEASE_BASE/sha256sums.txt" -o "$stage/sums" ||
 		die "校验文件下载失败"
 	want="$(sed -n "s/^\([0-9a-f]\{64\}\)  *$asset\$/\1/p" "$stage/sums")"
 	[ -n "$want" ] || die "sha256sums.txt 里没有 $asset 这一项"
@@ -579,6 +580,8 @@ monitor hub 安装器
   --yes, -y      跳过确认
   --help, -h     显示这段
 
+  MONITOR_GITHUB_MIRROR  GitHub 下载镜像的 HTTPS 基础地址，默认直连 GitHub。
+
 hub 只监听 127.0.0.1，公网访问不到，需要自己配 nginx / caddy / CF 隧道把
 域名指过来，配法见 https://monitor-document.pages.dev/install/reverse-proxy
 
@@ -646,6 +649,10 @@ case "$ACTION" in
 uninstall) need_systemd; banner; uninstall_hub ;;
 reset) banner; reset_password ;;
 *)
+	case "$GITHUB_BASE" in
+	https://?*) ;;
+	*) die "MONITOR_GITHUB_MIRROR 必须是 HTTPS 地址" ;;
+	esac
 	need_systemd
 	check_self
 	if [ -t 0 ]; then

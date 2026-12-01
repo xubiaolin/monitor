@@ -27,6 +27,19 @@ curl -fsSL https://github.com/xubiaolin/monitor/releases/latest/download/install
 
 Hub 默认监听 `127.0.0.1:28080`。配置反向代理，将 HTTPS 域名转发到这个地址，再访问 `https://你的域名/admin`，用初始密码登录。 [反向代理配置](https://monitor-document.pages.dev/install/reverse-proxy)
 
+#### 使用 GitHub 加速镜像
+
+安装或升级时，可设置 `MONITOR_GITHUB_MIRROR`，让安装器通过镜像查询版本、更新脚本并下载 Hub 和校验文件。留空时直接访问 GitHub。
+
+```sh
+MONITOR_GITHUB_MIRROR=https://git.mirrors.imoyuapp.win/https://github.com
+curl -fsSL "$MONITOR_GITHUB_MIRROR/xubiaolin/monitor/releases/latest/download/install-hub.sh" -o install-hub.sh &&
+  chmod +x install-hub.sh &&
+  sudo MONITOR_GITHUB_MIRROR="$MONITOR_GITHUB_MIRROR" ./install-hub.sh
+```
+
+此示例需要 Release 中的 `install-hub.sh` 已支持该变量。
+
 ### 2. 接入监控节点
 
 1. 在后台「节点」页点击「添加节点」，输入名称并保存。
