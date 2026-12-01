@@ -1,6 +1,6 @@
-//! Outbound alerts through a Telegram bot, a webhook with a JSON body template,
-//! or both. Channels are read from the settings at send time, so a panel edit
-//! applies to the next alert.
+//! Outbound alerts through Telegram, a JSON webhook, SMTP, or DingTalk.
+//! Channels are read from the settings at send time, so a panel edit applies to
+//! the next alert.
 //!
 //! Events: a node going offline and returning, a billing period's traffic
 //! crossing the threshold and the full allowance, expiry dates approaching or
@@ -16,8 +16,15 @@ use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use base64::{engine::general_purpose::STANDARD, Engine};
 use chrono::{DateTime, NaiveDate, TimeZone, Timelike, Utc};
+use lettre::message::header::ContentType;
+use lettre::message::Mailbox;
+use lettre::transport::smtp::authentication::Credentials;
+use lettre::{AsyncSmtpTransport, AsyncTransport, Message, Tokio1Executor};
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue, CONTENT_TYPE};
+use reqwest::Url;
+use ring::hmac;
 use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tracing::{debug, warn};
@@ -47,6 +54,7 @@ pub struct Note {
 pub const QUEUE: usize = 64;
 const ATTEMPTS: u32 = 3;
 const RETRY: Duration = Duration::from_secs(10);
+const SEND_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Nodes listed in one alert before the rest are only counted. Discord rejects a
 /// message over 2000 characters and WeCom one over 2048 bytes, and an outage on
@@ -88,7 +96,14 @@ const NUMBERS: [(&str, i64, i64, i64, &str); 3] = [
 
 /// Credentials, reported to the panel only as set or unset. A webhook URL is
 /// commonly the credential itself (Discord, Slack, DingTalk, WeCom, Bark).
-const SECRETS: [&str; 3] = ["notify_telegram_token", "notify_webhook_url", "notify_webhook_headers"];
+const SECRETS: [&str; 6] = [
+    "notify_telegram_token",
+    "notify_webhook_url",
+    "notify_webhook_headers",
+    "notify_smtp_password",
+    "notify_dingtalk_url",
+    "notify_dingtalk_secret",
+];
 
 fn number(app: &App, key: &str) -> i64 {
     let (_, min, max, default, _) =
@@ -115,6 +130,12 @@ pub fn settings(app: &App, out: &mut serde_json::Map<String, Value>) {
     out.insert("notify_telegram_chat".into(), json!(app.db.get("notify_telegram_chat").unwrap_or_default()));
     out.insert("notify_telegram_text".into(), json!(template(app, "notify_telegram_text", DEFAULT_TEXT)));
     out.insert("notify_webhook_body".into(), json!(template(app, "notify_webhook_body", DEFAULT_BODY)));
+    for key in
+        ["notify_smtp_host", "notify_smtp_port", "notify_smtp_user", "notify_smtp_from", "notify_smtp_to"]
+    {
+        out.insert(key.into(), json!(app.db.get(key).unwrap_or_default()));
+    }
+    out.insert("notify_smtp_tls".into(), json!(template(app, "notify_smtp_tls", "tls")));
     for key in SECRETS {
         out.insert(format!("{key}_set"), json!(setting(app, key).is_some()));
     }
@@ -162,6 +183,15 @@ pub fn setting_error(key: &str, value: &str) -> Option<String> {
         | "notify_webhook_url"
         | "notify_telegram_text"
         | "notify_webhook_body"
+        | "notify_smtp_host"
+        | "notify_smtp_port"
+        | "notify_smtp_tls"
+        | "notify_smtp_user"
+        | "notify_smtp_password"
+        | "notify_smtp_from"
+        | "notify_smtp_to"
+        | "notify_dingtalk_url"
+        | "notify_dingtalk_secret"
             if value.is_empty() =>
         {
             None
@@ -190,9 +220,50 @@ pub fn setting_error(key: &str, value: &str) -> Option<String> {
                 .is_err()
                 .then_some("Webhook 请求体填入内容后必须是合法的 JSON，占位符要放在引号里")
         }
+        "notify_smtp_host" => {
+            (!valid_smtp_host(value)).then_some("SMTP 服务器要填主机名或 IP，端口请单独填写")
+        }
+        "notify_smtp_port" => (!value.parse::<u16>().is_ok_and(|port| port > 0))
+            .then_some("SMTP 端口要填 1 到 65535 之间的整数"),
+        "notify_smtp_tls" => {
+            (!matches!(value, "tls" | "starttls")).then_some("SMTP 加密方式要选 TLS 或 STARTTLS")
+        }
+        "notify_smtp_from" | "notify_smtp_to" => (value.contains(['\r', '\n'])
+            || value.parse::<Mailbox>().is_err())
+        .then_some("请填写有效的邮箱地址"),
+        "notify_smtp_user" | "notify_smtp_password" | "notify_dingtalk_secret" => (value.trim().is_empty()
+            || value.chars().any(char::is_control))
+        .then_some("凭据不能为空白或包含控制字符"),
+        "notify_dingtalk_url" => {
+            dingtalk_url(value).is_none().then_some("请填写完整的钉钉 HTTPS Webhook，包含 access_token")
+        }
         _ => return Some(format!("没有这个设置项：{key}")),
     };
     problem.map(Into::into)
+}
+
+fn valid_smtp_host(host: &str) -> bool {
+    host.parse::<IpAddr>().is_ok()
+        || (host.len() <= 253
+            && host.split('.').all(|label| {
+                !label.is_empty()
+                    && label.len() <= 63
+                    && !label.starts_with('-')
+                    && !label.ends_with('-')
+                    && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            }))
+}
+
+fn dingtalk_url(value: &str) -> Option<Url> {
+    let url = Url::parse(value).ok()?;
+    (url.scheme() == "https"
+        && url.host().is_some()
+        && url.username().is_empty()
+        && url.password().is_none()
+        && url.fragment().is_none()
+        && url.query_pairs().any(|(key, value)| key == "access_token" && !value.is_empty())
+        && !url.query_pairs().any(|(key, _)| matches!(key.as_ref(), "timestamp" | "sign")))
+    .then_some(url)
 }
 
 /// Values that exercise every escape the body template must survive.
@@ -261,9 +332,68 @@ fn render(template: &str, note: &Note, site: &str, zone: Zone, json: bool) -> St
     out
 }
 
+struct Smtp {
+    host: String,
+    port: Option<u16>,
+    starttls: bool,
+    user: String,
+    password: String,
+    from: Mailbox,
+    to: Mailbox,
+}
+
+impl Smtp {
+    fn configured(app: &App) -> Option<Self> {
+        Some(Self {
+            host: setting(app, "notify_smtp_host")?,
+            port: setting(app, "notify_smtp_port").and_then(|port| port.parse().ok()),
+            starttls: app.db.get("notify_smtp_tls").as_deref() == Some("starttls"),
+            user: setting(app, "notify_smtp_user")?,
+            password: setting(app, "notify_smtp_password")?,
+            from: setting(app, "notify_smtp_from")?.parse().ok()?,
+            to: setting(app, "notify_smtp_to")?.parse().ok()?,
+        })
+    }
+
+    fn message(&self, note: &Note) -> Result<Message, lettre::error::Error> {
+        Message::builder()
+            .from(self.from.clone())
+            .to(self.to.clone())
+            .subject(note.title.replace(['\r', '\n'], " "))
+            .header(ContentType::TEXT_PLAIN)
+            .body(note.message.clone())
+    }
+
+    async fn send(&self, note: &Note) -> Result<(), Failure> {
+        let message =
+            self.message(note).map_err(|_| Failure::message(false, "无法生成邮件，请检查发件人和收件人"))?;
+        let builder = if self.starttls {
+            AsyncSmtpTransport::<Tokio1Executor>::starttls_relay(&self.host)
+        } else {
+            AsyncSmtpTransport::<Tokio1Executor>::relay(&self.host)
+        };
+        let mut builder = builder.map_err(|_| Failure::message(false, "无法初始化 SMTP 加密连接"))?;
+        if let Some(port) = self.port {
+            builder = builder.port(port);
+        }
+        let transport =
+            builder.credentials(Credentials::new(self.user.clone(), self.password.clone())).build();
+        let response = tokio::time::timeout(SEND_TIMEOUT, transport.send(message))
+            .await
+            .map_err(|_| Failure::message(true, "SMTP 请求超时"))?;
+        response.map_err(|error| match error.status() {
+            Some(code) => Failure::message(error.is_transient(), format!("SMTP 服务器拒绝请求（{code}）")),
+            None => Failure::message(true, "SMTP 连接失败，请检查服务器、端口和加密方式"),
+        })?;
+        Ok(())
+    }
+}
+
 enum Channel {
     Telegram { token: String, chat: String, text: String },
     Webhook { url: String, headers: String, body: String },
+    Email(Smtp),
+    DingTalk { url: Url, secret: String },
 }
 
 impl Channel {
@@ -271,6 +401,8 @@ impl Channel {
         match self {
             Channel::Telegram { .. } => "Telegram",
             Channel::Webhook { .. } => "Webhook",
+            Channel::Email(_) => "邮箱",
+            Channel::DingTalk { .. } => "钉钉",
         }
     }
 }
@@ -290,6 +422,15 @@ fn channels(app: &App) -> Vec<Channel> {
         let headers = app.db.get("notify_webhook_headers").unwrap_or_default();
         out.push(Channel::Webhook { url, headers, body: template(app, "notify_webhook_body", DEFAULT_BODY) });
     }
+    if let Some(smtp) = Smtp::configured(app) {
+        out.push(Channel::Email(smtp));
+    }
+    if let (Some(url), Some(secret)) = (
+        setting(app, "notify_dingtalk_url").and_then(|url| dingtalk_url(&url)),
+        setting(app, "notify_dingtalk_secret"),
+    ) {
+        out.push(Channel::DingTalk { url, secret });
+    }
     out
 }
 
@@ -305,6 +446,41 @@ struct Failure {
     shown: String,
 }
 
+impl Failure {
+    fn message(retry: bool, message: impl Into<String>) -> Self {
+        let shown = message.into();
+        Self { retry, reason: shown.clone(), shown }
+    }
+}
+
+fn signed_dingtalk_url(mut url: Url, secret: &str, timestamp: i64) -> Url {
+    let key = hmac::Key::new(hmac::HMAC_SHA256, secret.as_bytes());
+    let signature = hmac::sign(&key, format!("{timestamp}\n{secret}").as_bytes());
+    url.query_pairs_mut()
+        .append_pair("timestamp", &timestamp.to_string())
+        .append_pair("sign", &STANDARD.encode(signature.as_ref()));
+    url
+}
+
+async fn dingtalk_response(mut response: reqwest::Response) -> Result<(), Failure> {
+    // Keep the business response bounded and never echo the remote body to logs.
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|_| Failure::message(true, "读取钉钉响应失败"))?
+    {
+        if body.len() + chunk.len() > 4096 {
+            return Err(Failure::message(false, "钉钉响应过长"));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    match serde_json::from_slice::<Value>(&body).ok().and_then(|body| body["errcode"].as_i64()) {
+        Some(0) => Ok(()),
+        Some(code) => {
+            Err(Failure::message(false, format!("钉钉拒收消息（错误码 {code}），请检查机器人安全设置和凭据")))
+        }
+        None => Err(Failure::message(false, "钉钉响应缺少有效的错误码")),
+    }
+}
+
 /// The client alerts are sent with, separate from `App::http` because it must not
 /// follow redirects. reqwest resends a POST answered with 301 or 302 as a GET
 /// without its body, which the far end typically accepts: the panel would report
@@ -316,7 +492,7 @@ fn client() -> &'static reqwest::Client {
     static CLIENT: OnceLock<reqwest::Client> = OnceLock::new();
     CLIENT.get_or_init(|| {
         reqwest::Client::builder()
-            .timeout(Duration::from_secs(15))
+            .timeout(SEND_TIMEOUT)
             .redirect(reqwest::redirect::Policy::none())
             .build()
             .expect("http client")
@@ -347,6 +523,12 @@ async fn post(app: &App, channel: &Channel, note: &Note) -> Result<(), Failure> 
             }
             client().post(url).headers(map).body(render(body, note, &site, app.db.hub_zone(), true))
         }
+        Channel::Email(smtp) => return smtp.send(note).await,
+        Channel::DingTalk { url, secret } => {
+            client().post(signed_dingtalk_url(url.clone(), secret, Utc::now().timestamp_millis())).json(
+                &json!({"msgtype": "text", "text": {"content": format!("{}\n{}", note.title, note.message)}}),
+            )
+        }
     };
     // The URL is stripped from the error: Telegram's carries the bot token and a
     // webhook's is often the credential, and the error reaches both the journal
@@ -358,7 +540,16 @@ async fn post(app: &App, channel: &Channel, note: &Note) -> Result<(), Failure> 
     })?;
     let status = response.status();
     if status.is_success() {
+        if matches!(channel, Channel::DingTalk { .. }) {
+            return dingtalk_response(response).await;
+        }
         return Ok(());
+    }
+    if matches!(channel, Channel::DingTalk { .. }) {
+        return Err(Failure::message(
+            status.is_server_error() || status == StatusCode::TOO_MANY_REQUESTS,
+            format!("钉钉请求失败（HTTP {}）", status.as_u16()),
+        ));
     }
     // The first chunk carries the reason (Telegram's `description`, Discord's
     // `message`) without reading an error page of arbitrary length.
@@ -809,6 +1000,71 @@ mod tests {
     /// Offline alerts are only marked while a channel exists to carry them.
     fn with_channel(app: &App) {
         app.db.set("notify_webhook_url", "http://127.0.0.1:9/").unwrap();
+    }
+
+    #[test]
+    fn email_requires_complete_settings_and_builds_a_plain_text_message() {
+        let app = app();
+        for (key, value) in [
+            ("notify_smtp_host", "smtp.example.com"),
+            ("notify_smtp_user", "admin"),
+            ("notify_smtp_from", "monitor@example.com"),
+            ("notify_smtp_to", "admin@example.com"),
+            ("notify_smtp_tls", "starttls"),
+        ] {
+            assert_eq!(setting_error(key, value), None);
+            app.db.set(key, value).unwrap();
+        }
+        assert!(channels(&app).is_empty());
+        app.db.set("notify_smtp_password", "test-password").unwrap();
+        let configured = channels(&app);
+        let [Channel::Email(smtp)] = configured.as_slice() else { panic!("expected SMTP channel") };
+        assert!(smtp.starttls);
+        assert_eq!(smtp.port, None);
+        let note = Note {
+            title: "Node offline\r\nBcc: other@example.com".into(),
+            message: "Check node".into(),
+            ..Default::default()
+        };
+        let email = String::from_utf8(smtp.message(&note).unwrap().formatted()).unwrap();
+        assert!(email.contains("To: admin@example.com\r\n"));
+        assert!(email.contains("Content-Type: text/plain; charset=utf-8\r\n"));
+        assert!(!email.contains("\r\nBcc:"));
+        assert_eq!(email.split_once("\r\n\r\n").unwrap().1.trim_end(), "Check node");
+    }
+
+    #[test]
+    fn dingtalk_signs_the_current_timestamp_and_keeps_the_token() {
+        let url = dingtalk_url("https://oapi.dingtalk.com/robot/send?access_token=test-token").unwrap();
+        let signed = signed_dingtalk_url(url, "SECexample", 1577262236757);
+        assert_eq!(signed.query().unwrap(), "access_token=test-token&timestamp=1577262236757&sign=3O%2F%2BJkmT6LIkyEifgagk27DzxKJTl4agVk3rjPORAak%3D");
+    }
+
+    #[tokio::test]
+    async fn dingtalk_checks_the_error_code_inside_a_successful_http_response() {
+        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let routes = axum::Router::new()
+            .route("/ok", axum::routing::get(|| async { Json(json!({"errcode": 0})) }))
+            .route(
+                "/refused",
+                axum::routing::get(|| async {
+                    Json(json!({"errcode": 310000, "errmsg": "private details"}))
+                }),
+            )
+            .route("/malformed", axum::routing::get(|| async { "not JSON" }));
+        let server = tokio::spawn(async move { axum::serve(listener, routes).await.unwrap() });
+        for path in ["ok", "refused", "malformed"] {
+            let response = client().get(format!("http://{address}/{path}")).send().await.unwrap();
+            let result = dingtalk_response(response).await;
+            assert_eq!(result.is_ok(), path == "ok");
+            if let Err(failure) = result {
+                assert!(!failure.retry);
+                assert!(!failure.reason.contains("private details"));
+                assert_eq!(failure.shown.contains("310000"), path == "refused");
+            }
+        }
+        server.abort();
     }
 
     #[test]

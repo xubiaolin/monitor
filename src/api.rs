@@ -4762,14 +4762,37 @@ mod tests {
         app.db.set("notify_telegram_token", "123:bot-secret").unwrap();
         app.db.set("notify_webhook_url", "https://hooks.example/url-secret").unwrap();
         app.db.set("notify_webhook_headers", "Authorization: header-secret").unwrap();
+        let app = std::sync::Arc::new(app);
+        let saved = save_settings(
+            Admin,
+            State(app.clone()),
+            HeaderMap::new(),
+            Json(json!({
+                "notify_smtp_password": "mail-secret",
+                "notify_dingtalk_url": "https://oapi.dingtalk.com/robot/send?access_token=ding-token",
+                "notify_dingtalk_secret": "ding-secret",
+            })),
+        )
+        .await;
+        assert_eq!(saved.status(), StatusCode::OK);
 
-        let Json(body) =
-            settings(Admin, axum::extract::State(std::sync::Arc::new(app)), peer(), HeaderMap::new()).await;
+        let Json(body) = settings(Admin, State(app), peer(), HeaderMap::new()).await;
         assert_eq!(body["github_client_id"], "public-id");
         assert_eq!(body["github_secret_set"], true);
         assert_eq!(body["notify_webhook_url_set"], true);
+        assert_eq!(body["notify_smtp_password_set"], true);
+        assert_eq!(body["notify_dingtalk_url_set"], true);
+        assert_eq!(body["notify_dingtalk_secret_set"], true);
         assert!(body.get("github_client_secret").is_none());
-        for secret in ["super-secret", "bot-secret", "url-secret", "header-secret"] {
+        for secret in [
+            "super-secret",
+            "bot-secret",
+            "url-secret",
+            "header-secret",
+            "mail-secret",
+            "ding-token",
+            "ding-secret",
+        ] {
             assert!(!body.to_string().contains(secret), "{secret}");
         }
     }

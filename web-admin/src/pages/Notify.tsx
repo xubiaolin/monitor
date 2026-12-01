@@ -6,6 +6,7 @@ import { Badge } from "@/components/ui/badge"
 import { Button } from "@/components/ui/button"
 import { Card } from "@/components/ui/card"
 import { Input } from "@/components/ui/input"
+import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select"
 import { Switch } from "@/components/ui/switch"
 
 import { Field, TEXTAREA } from "@/components/common"
@@ -147,6 +148,10 @@ export function Notify({ nodes, refresh }: { nodes: Node[]; refresh: () => void 
   const typed = (...keys: string[]) =>
     Object.fromEntries(keys.filter((k) => typeof s[k] === "string" && s[k] !== "").map((k) => [k, text(k)]))
   const secretHint = (k: string) => (s[`${k}_set`] ? "已设置，留空不变" : "未设置")
+  const smtpFields = ["notify_smtp_host", "notify_smtp_port", "notify_smtp_tls", "notify_smtp_user", "notify_smtp_from", "notify_smtp_to"]
+  const smtpConfigured = !!s.notify_smtp_password_set &&
+    ["notify_smtp_host", "notify_smtp_user", "notify_smtp_from", "notify_smtp_to"].every((key) => text(key) !== "")
+  const dingCredentials = typed("notify_dingtalk_url", "notify_dingtalk_secret")
 
   async function test() {
     setTesting(true)
@@ -167,7 +172,7 @@ export function Notify({ nodes, refresh }: { nodes: Node[]; refresh: () => void 
           <div className="min-w-0 flex-1">
             <h3 className="text-sm font-medium">通知渠道</h3>
             <p className="mt-1 text-xs leading-relaxed text-muted-foreground">
-              Telegram 和 Webhook 配了哪个就发哪个，也可以同时用。离线通知在下方按节点打开；流量和到期提醒对填了额度、到期日的节点生效。
+              已配置的渠道会同时接收通知。离线通知在下方按节点打开，流量和到期提醒对填了额度、到期日的节点生效。
             </p>
           </div>
           <Button size="sm" variant="secondary" disabled={testing} onClick={test}>
@@ -255,6 +260,63 @@ export function Notify({ nodes, refresh }: { nodes: Node[]; refresh: () => void 
             <Button size="sm" variant="ghost" onClick={() => save({ notify_webhook_url: "", notify_webhook_headers: "" }, "已清除 Webhook")}>
               清除
             </Button>
+          )}
+        </div>
+      </ChannelCard>
+
+      <ChannelCard title="邮箱（SMTP）" configured={smtpConfigured}>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="SMTP 服务器">
+            <Input aria-label="SMTP 服务器" value={text("notify_smtp_host")} onChange={(e) => set("notify_smtp_host", e.target.value)} placeholder="smtp.example.com" />
+          </Field>
+          <Field label="端口" hint="留空使用所选加密方式的默认端口">
+            <Input aria-label="SMTP 端口" type="number" min={1} max={65535} value={text("notify_smtp_port")} onChange={(e) => set("notify_smtp_port", e.target.value)} placeholder={text("notify_smtp_tls") === "starttls" ? "587" : "465"} />
+          </Field>
+          <Field label="加密方式">
+            <Select value={text("notify_smtp_tls")} onValueChange={(v) => set("notify_smtp_tls", v)}>
+              <SelectTrigger aria-label="SMTP 加密方式" className="w-full"><SelectValue /></SelectTrigger>
+              <SelectContent position="popper">
+                <SelectItem value="tls">TLS</SelectItem>
+                <SelectItem value="starttls">STARTTLS</SelectItem>
+              </SelectContent>
+            </Select>
+          </Field>
+          <Field label="SMTP 账号">
+            <Input aria-label="SMTP 账号" value={text("notify_smtp_user")} onChange={(e) => set("notify_smtp_user", e.target.value)} />
+          </Field>
+          <Field label="密码或授权码" hint={secretHint("notify_smtp_password")}>
+            <Input aria-label="SMTP 密码或授权码" type="password" autoComplete="new-password" value={text("notify_smtp_password")} onChange={(e) => set("notify_smtp_password", e.target.value)} />
+          </Field>
+          <Field label="发件人邮箱">
+            <Input aria-label="发件人邮箱" value={text("notify_smtp_from")} onChange={(e) => set("notify_smtp_from", e.target.value)} placeholder="monitor@example.com" />
+          </Field>
+          <Field label="收件人邮箱">
+            <Input aria-label="收件人邮箱" value={text("notify_smtp_to")} onChange={(e) => set("notify_smtp_to", e.target.value)} placeholder="admin@example.com" />
+          </Field>
+        </div>
+        <div className="flex gap-2">
+          <Button size="sm" onClick={() => save({ ...Object.fromEntries(smtpFields.map((key) => [key, text(key)])), ...typed("notify_smtp_password") })}>
+            保存邮箱
+          </Button>
+          {!!s.notify_smtp_password_set && (
+            <Button size="sm" variant="ghost" onClick={() => save({ ...Object.fromEntries(smtpFields.map((key) => [key, ""])), notify_smtp_password: "" }, "已清除邮箱")}>清除</Button>
+          )}
+        </div>
+      </ChannelCard>
+
+      <ChannelCard title="钉钉群机器人" configured={!!s.notify_dingtalk_url_set && !!s.notify_dingtalk_secret_set}>
+        <div className="grid gap-4 sm:grid-cols-2">
+          <Field label="Webhook" hint={secretHint("notify_dingtalk_url")}>
+            <Input aria-label="钉钉 Webhook" type="password" autoComplete="off" value={text("notify_dingtalk_url")} onChange={(e) => set("notify_dingtalk_url", e.target.value)} />
+          </Field>
+          <Field label="Secret" hint={`机器人安全设置中「加签」的密钥。${secretHint("notify_dingtalk_secret")}`}>
+            <Input aria-label="钉钉 Secret" type="password" autoComplete="new-password" value={text("notify_dingtalk_secret")} onChange={(e) => set("notify_dingtalk_secret", e.target.value)} />
+          </Field>
+        </div>
+        <div className="flex gap-2">
+          <Button size="sm" disabled={!Object.keys(dingCredentials).length} onClick={() => save(dingCredentials)}>保存钉钉</Button>
+          {!!(s.notify_dingtalk_url_set || s.notify_dingtalk_secret_set) && (
+            <Button size="sm" variant="ghost" onClick={() => save({ notify_dingtalk_url: "", notify_dingtalk_secret: "" }, "已清除钉钉")}>清除</Button>
           )}
         </div>
       </ChannelCard>
